@@ -170,7 +170,7 @@ async def test_book_now_clear_cart_failure_does_not_mask_a_successful_result(cli
 
 
 async def test_book_now_never_locked_skips_unlock_in_cleanup(client_cls):
-    client = _make_fake_client(get_rate_invoice=AsyncMock(side_effect=RuntimeError("network error")))
+    client = _make_fake_client(lock_tee_time=AsyncMock(side_effect=RuntimeError("network error")))
     client_cls.return_value = client
 
     result = await book_now(_sample_request())
@@ -200,3 +200,27 @@ async def test_book_now_with_its_own_client_logs_in_and_closes_it(client_cls):
 
     client.login.assert_awaited_once()
     client.aclose.assert_awaited_once()
+
+
+async def test_book_now_locks_the_slot_before_fetching_the_rate_invoice(client_cls):
+    client = _make_fake_client()
+    client_cls.return_value = client
+    calls = []
+    client.lock_tee_time.side_effect = lambda *a, **k: calls.append("lock") or []
+    client.get_rate_invoice.side_effect = lambda *a, **k: calls.append("invoice") or {}
+
+    result = await book_now(_sample_request())
+
+    assert result.success is True
+    assert calls == ["lock", "invoice"]
+
+
+async def test_book_now_rate_invoice_failure_after_lock_releases_the_lock(client_cls):
+    client = _make_fake_client(get_rate_invoice=AsyncMock(side_effect=RuntimeError("network error")))
+    client_cls.return_value = client
+
+    result = await book_now(_sample_request())
+
+    assert result.success is False
+    client.unlock_tee_time.assert_awaited_once()
+    client.clear_cart.assert_not_awaited()
