@@ -178,3 +178,25 @@ async def test_book_now_never_locked_skips_unlock_in_cleanup(client_cls):
     assert result.success is False
     client.unlock_tee_time.assert_not_awaited()
     client.clear_cart.assert_not_awaited()
+
+
+async def test_book_now_reuses_a_logged_in_client_and_leaves_it_open(client_cls):
+    client = _make_fake_client()
+
+    result = await book_now(_sample_request(), client)
+
+    assert result.success is True
+    client_cls.assert_not_called()
+    client.login.assert_not_awaited()  # no second login round trip before the lock
+    client.lock_tee_time.assert_awaited_once()
+    client.aclose.assert_not_awaited()  # the caller owns it
+
+
+async def test_book_now_with_its_own_client_logs_in_and_closes_it(client_cls):
+    client = _make_fake_client()
+    client_cls.return_value = client
+
+    await book_now(_sample_request())
+
+    client.login.assert_awaited_once()
+    client.aclose.assert_awaited_once()

@@ -79,9 +79,7 @@ async def test_try_find_slot_treats_a_failed_search_as_not_found_yet():
 @pytest.fixture
 def polling():
     client = MagicMock(login=AsyncMock(), aclose=AsyncMock())
-    with patch.object(sched, "TeeItUpClient", return_value=client), patch.object(
-        sched, "sleep_until", AsyncMock()
-    ) as sleep_until, patch.object(sched.asyncio, "sleep", AsyncMock()) as nap, patch.object(
+    with patch.object(sched, "sleep_until", AsyncMock()) as sleep_until, patch.object(sched.asyncio, "sleep", AsyncMock()) as nap, patch.object(
         sched, "utc_now", return_value=_OPEN_AT + timedelta(seconds=1)
     ) as now:
         yield SimpleNamespace(client=client, sleep_until=sleep_until, nap=nap, now=now)
@@ -90,18 +88,18 @@ def polling():
 async def test_poll_for_slot_logs_in_waits_for_open_then_returns_the_slot(polling):
     slot = MagicMock()
     with patch.object(sched, "try_find_slot", AsyncMock(return_value=slot)):
-        assert await sched.poll_for_slot(_booking()) is slot
+        assert await sched.poll_for_slot(polling.client, _booking()) is slot
 
     polling.client.login.assert_awaited_once()
     polling.sleep_until.assert_awaited_once_with(_OPEN_AT)
     polling.nap.assert_not_awaited()
-    polling.client.aclose.assert_awaited_once()
+    polling.client.aclose.assert_not_awaited()  # the caller owns it and books with it next
 
 
 async def test_poll_for_slot_retries_until_the_slot_appears(polling):
     slot = MagicMock()
     with patch.object(sched, "try_find_slot", AsyncMock(side_effect=[None, None, slot])) as find:
-        assert await sched.poll_for_slot(_booking()) is slot
+        assert await sched.poll_for_slot(polling.client, _booking()) is slot
 
     assert find.await_count == 3
     assert polling.nap.await_count == 2
@@ -111,20 +109,17 @@ async def test_poll_for_slot_retries_until_the_slot_appears(polling):
 async def test_poll_for_slot_gives_up_after_the_deadline(polling):
     polling.now.return_value = _DEADLINE + timedelta(seconds=1)
     with patch.object(sched, "try_find_slot", AsyncMock(return_value=None)) as find:
-        assert await sched.poll_for_slot(_booking()) is None
+        assert await sched.poll_for_slot(polling.client, _booking()) is None
 
     find.assert_awaited_once()  # always one attempt, even if we start past the deadline
     polling.nap.assert_not_awaited()
-    polling.client.aclose.assert_awaited_once()
 
 
-async def test_poll_for_slot_closes_the_client_when_login_fails(polling):
+async def test_poll_for_slot_lets_a_login_failure_propagate(polling):
     polling.client.login.side_effect = RuntimeError("bad credentials")
 
     with pytest.raises(RuntimeError):
-        await sched.poll_for_slot(_booking())
-
-    polling.client.aclose.assert_awaited_once()
+        await sched.poll_for_slot(polling.client, _booking())
 
 
 # --- claim_booking / finish_booking ----------------------------------------------
@@ -169,19 +164,27 @@ async def test_finish_booking_ignores_a_booking_that_no_longer_exists(repo, sess
 
 @pytest.fixture
 def run():
-    with patch.object(sched, "claim_booking", AsyncMock(return_value=_booking())) as claim, patch.object(
+    client = MagicMock(aclose=AsyncMock())
+    with patch.object(sched, "TeeItUpClient", return_value=client), patch.object(
+        sched, "claim_booking", AsyncMock(return_value=_booking())
+    ) as claim, patch.object(
         sched, "poll_for_slot", AsyncMock(return_value=MagicMock())
     ) as poll, patch.object(sched, "slot_to_book_request", return_value="request") as to_request, patch.object(
         sched, "book_now", AsyncMock(return_value=BookNowResult(success=True, order_id="o1", detail="Booked"))
     ) as book, patch.object(sched, "finish_booking", AsyncMock()) as finish:
-        yield SimpleNamespace(claim=claim, poll=poll, to_request=to_request, book=book, finish=finish)
+        yield SimpleNamespace(
+            client=client, claim=claim, poll=poll, to_request=to_request, book=book, finish=finish
+        )
 
 
 async def test_run_books_the_found_slot_and_records_success(run):
     await sched.run_scheduled_booking("b1")
 
-    run.book.assert_awaited_once_with("request")
+    run.poll.assert_awaited_once()
+    assert run.poll.call_args.args[0] is run.client
+    run.book.assert_awaited_once_with("request", run.client)  # same session as the search, no second login
     run.finish.assert_awaited_once_with("b1", BookingStatus.BOOKED, "Booked", "o1")
+    run.client.aclose.assert_awaited_once()
 
 
 async def test_run_records_failure_when_the_booking_attempt_fails(run):
@@ -208,6 +211,7 @@ async def test_run_does_nothing_when_the_booking_was_cancelled(run):
 
     run.poll.assert_not_awaited()
     run.finish.assert_not_awaited()
+    run.client.aclose.assert_not_awaited()
 
 
 async def test_run_marks_failed_instead_of_leaving_it_searching_on_a_crash(run):
@@ -216,6 +220,7 @@ async def test_run_marks_failed_instead_of_leaving_it_searching_on_a_crash(run):
     await sched.run_scheduled_booking("b1")
 
     run.finish.assert_awaited_once_with("b1", BookingStatus.FAILED, "RuntimeError: boom")
+    run.client.aclose.assert_awaited_once()
 
 
 # --- schedule_job / unschedule_job -----------------------------------------------
