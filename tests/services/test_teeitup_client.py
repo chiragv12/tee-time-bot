@@ -163,16 +163,28 @@ async def test_get_reservation_token_returns_bare_string(authed_client):
 
 async def test_add_reservation_posts_to_legacy_host_without_session_header(client):
     fake_response = _mock_response()
-    inner_client = MagicMock()
-    inner_client.post = AsyncMock(return_value=fake_response)
-    inner_client.__aenter__ = AsyncMock(return_value=inner_client)
-    inner_client.__aexit__ = AsyncMock(return_value=False)
-
-    with patch("app.services.teeitup_client.httpx.AsyncClient", return_value=inner_client):
+    with patch.object(client._reservation_http, "post", AsyncMock(return_value=fake_response)) as mock_post:
         result = await client.add_reservation({"TeeTime.FacilityID": 7743})
 
-    inner_client.post.assert_awaited_once_with("https://tr.gnsvc.com/AddReservation", data={"TeeTime.FacilityID": 7743})
+    mock_post.assert_awaited_once_with("/AddReservation", data={"TeeTime.FacilityID": 7743})
+    assert "headers" not in mock_post.call_args.kwargs
+    assert str(client._reservation_http.base_url).rstrip("/") == "https://tr.gnsvc.com"
     assert result is fake_response
+
+
+async def test_add_reservation_raises_on_http_error(client):
+    with patch.object(client._reservation_http, "post", AsyncMock(return_value=_mock_response(raise_error=True))):
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.add_reservation({})
+
+
+async def test_aclose_closes_both_hosts_clients():
+    c = TeeItUpClient()
+
+    await c.aclose()
+
+    assert c._http.is_closed
+    assert c._reservation_http.is_closed
 
 
 async def test_poll_order_status_sends_cart_and_item_id(authed_client):
