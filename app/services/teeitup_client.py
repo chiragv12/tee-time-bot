@@ -7,6 +7,8 @@ import httpx
 
 from app.config import settings
 
+RESERVATION_API_BASE = "https://tr.gnsvc.com"
+
 
 class TeeItUpClient:
     def __init__(self) -> None:
@@ -17,9 +19,13 @@ class TeeItUpClient:
             headers={"x-be-alias": settings.teeitup_site_alias},
             timeout=10.0,
         )
+        # AddReservation lives on a different host (docs/teeitup-api.md step 9). One client per
+        # TeeItUpClient instead of one per call, so it shares this client's lifetime and pool.
+        self._reservation_http = httpx.AsyncClient(base_url=RESERVATION_API_BASE, timeout=10.0)
 
     async def aclose(self) -> None:
         await self._http.aclose()
+        await self._reservation_http.aclose()
 
     def _auth_headers(self) -> dict[str, str]:
         if not self._session_token:
@@ -137,10 +143,9 @@ class TeeItUpClient:
 
     async def add_reservation(self, form_data: dict) -> httpx.Response:
         # Different host, form-encoded, no session header — see docs/teeitup-api.md step 9.
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post("https://tr.gnsvc.com/AddReservation", data=form_data)
-            response.raise_for_status()
-            return response
+        response = await self._reservation_http.post("/AddReservation", data=form_data)
+        response.raise_for_status()
+        return response
 
     async def poll_order_status(self, order_id: str, cart_id: str, cart_item_id: str) -> dict:
         response = await self._http.patch(
