@@ -47,22 +47,22 @@ async def try_find_slot(client: TeeItUpClient, booking: BookingRecord) -> TeeTim
     )
 
 
-async def poll_for_slot(booking: BookingRecord) -> TeeTimeSlot | None:
-    """Log in early, wait for the window to open, then search every poll interval until the deadline."""
+async def poll_for_slot(client: TeeItUpClient, booking: BookingRecord) -> TeeTimeSlot | None:
+    """Log in early, wait for the window to open, then search every poll interval until the deadline.
+
+    The caller owns ``client`` and reuses its session to book, so there's no second login
+    between finding the slot and locking it.
+    """
     deadline = compute_deadline(booking.open_at, booking.created_at)
-    client = TeeItUpClient()
-    try:
-        await client.login()
-        logger.info("booking %s: logged in, waiting for the window to open at %s", booking.id, booking.open_at)
-        await sleep_until(booking.open_at)
-        logger.info("booking %s: window open, searching until %s", booking.id, deadline)
-        while True:
-            slot = await try_find_slot(client, booking)
-            if slot is not None or utc_now() >= deadline:
-                return slot
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
-    finally:
-        await client.aclose()
+    await client.login()
+    logger.info("booking %s: logged in, waiting for the window to open at %s", booking.id, booking.open_at)
+    await sleep_until(booking.open_at)
+    logger.info("booking %s: window open, searching until %s", booking.id, deadline)
+    while True:
+        slot = await try_find_slot(client, booking)
+        if slot is not None or utc_now() >= deadline:
+            return slot
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
 
 async def claim_booking(booking_id: str) -> BookingRecord | None:
@@ -85,26 +85,35 @@ async def finish_booking(
             await repository.update_status(session, booking, status, detail, order_id)
 
 
+async def search_and_book(client: TeeItUpClient, booking: BookingRecord) -> None:
+    """Find the slot, then book it on the same logged-in client."""
+    slot = await poll_for_slot(client, booking)
+    if slot is None:
+        logger.info("booking %s: slot never appeared, terminating", booking.id)
+        await finish_booking(
+            booking.id,
+            BookingStatus.TERMINATED,
+            f"Slot never appeared within {settings.search_window_minutes} minutes of the window opening",
+        )
+        return
+    logger.info("booking %s: found %s %s (rate %s), booking it", booking.id, slot.local_date, slot.local_time, slot.rate_id)
+    result = await book_now(slot_to_book_request(slot, booking.player_count), client)
+    status = BookingStatus.BOOKED if result.success else BookingStatus.FAILED
+    logger.info("booking %s: %s - %s", booking.id, status, result.detail)
+    await finish_booking(booking.id, status, result.detail, result.order_id)
+
+
 async def run_scheduled_booking(booking_id: str) -> None:
     try:
         booking = await claim_booking(booking_id)
         if booking is None:
             logger.info("booking %s: not pending any more, skipping", booking_id)
             return
-        slot = await poll_for_slot(booking)
-        if slot is None:
-            logger.info("booking %s: slot never appeared, terminating", booking_id)
-            await finish_booking(
-                booking_id,
-                BookingStatus.TERMINATED,
-                f"Slot never appeared within {settings.search_window_minutes} minutes of the window opening",
-            )
-            return
-        logger.info("booking %s: found %s %s (rate %s), booking it", booking_id, slot.local_date, slot.local_time, slot.rate_id)
-        result = await book_now(slot_to_book_request(slot, booking.player_count))
-        status = BookingStatus.BOOKED if result.success else BookingStatus.FAILED
-        logger.info("booking %s: %s - %s", booking_id, status, result.detail)
-        await finish_booking(booking_id, status, result.detail, result.order_id)
+        client = TeeItUpClient()
+        try:
+            await search_and_book(client, booking)
+        finally:
+            await client.aclose()
     except Exception as exc:
         logger.exception("scheduled booking %s crashed", booking_id)
         await finish_booking(booking_id, BookingStatus.FAILED, f"{type(exc).__name__}: {exc}")

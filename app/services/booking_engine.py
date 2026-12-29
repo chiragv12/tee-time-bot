@@ -11,19 +11,26 @@ logger = logging.getLogger(__name__)
 INVENTORY_CHANNEL_ID = 20972
 
 
-async def book_now(request: BookNowRequest) -> BookNowResult:
+async def book_now(request: BookNowRequest, client: TeeItUpClient | None = None) -> BookNowResult:
     """Runs the full lock -> cart -> order -> commit sequence for one known slot.
+
+    Pass an already logged-in ``client`` (the scheduler does, from its search) to skip a
+    second login round trip before the lock; the caller then owns closing it. With no
+    client, this logs in on a fresh one and closes it itself.
 
     Sequence and endpoint shapes: docs/teeitup-api.md. The lock step is fired first
     since it's the actual point of contention in an open-time race. On any failure
     after the lock is acquired, we best-effort release the lock/cart so a retry
     (ours or anyone else's) isn't blocked by a slot we're not actually holding onto.
     """
-    client = TeeItUpClient()
+    owns_client = client is None
+    if owns_client:
+        client = TeeItUpClient()
     locked = False
     cart_id: str | None = None
     try:
-        await client.login()
+        if owns_client:
+            await client.login()
         customer = client.customer
         if not customer.get("phoneNumbers"):
             return BookNowResult(success=False, detail="TeeItUp account has no phone number on file")
@@ -174,7 +181,8 @@ async def book_now(request: BookNowRequest) -> BookNowResult:
         return BookNowResult(success=False, detail=f"{type(exc).__name__}: {exc}")
     finally:
         await _cleanup(client, request, locked, cart_id)
-        await client.aclose()
+        if owns_client:
+            await client.aclose()
 
 
 async def _cleanup(client: TeeItUpClient, request: BookNowRequest, locked: bool, cart_id: str | None) -> None:
