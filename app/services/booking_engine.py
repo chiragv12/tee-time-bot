@@ -35,16 +35,19 @@ async def book_now(request: BookNowRequest, client: TeeItUpClient | None = None)
         if not customer.get("phoneNumbers"):
             return BookNowResult(success=False, detail="TeeItUp account has no phone number on file")
 
+        # Lock first: it's the contended step in an open-time race (docs/teeitup-api.md,
+        # "Implications"), so nothing else should sit in front of it. The UI fires the rate
+        # invoice before the lock; this reorder hasn't been confirmed against a live booking yet.
+        lock = await client.lock_tee_time(request.course_id, request.local_date, request.local_time)
+        locked = True
+        logger.info("locked slot for %s %s", request.local_date, request.local_time)
+        logger.debug("lock response: %s", lock)
+
         # Mirrors clicking "Choose Rate" in the real flow (curls.md:88) — likely registers a
         # price/rate override server-side that add_reservation later expects to find; skipping
         # this previously produced "Unable to find stored override reference" from AddReservation.
         invoice = await client.get_rate_invoice(request.rate_id, request.gnc_facility_id, request.player_count)
         logger.debug("rate_invoice response: %s", invoice)
-
-        lock = await client.lock_tee_time(request.course_id, request.local_date, request.local_time)
-        locked = True
-        logger.info("locked slot for %s %s", request.local_date, request.local_time)
-        logger.debug("lock response: %s", lock)
 
         cart = await client.create_cart()
         cart_id = cart["id"]
